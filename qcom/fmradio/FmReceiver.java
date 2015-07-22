@@ -535,7 +535,6 @@ public class FmReceiver extends FmTransceiver
          return false;
       case FMState_Srch_InProg:
          Log.v(TAG, "disable: Cancelling the on going search operation prior to disabling FM");
-         setSearchState(subSrchLevel_SrchAbort);
          cancelSearch();
          Log.v(TAG, "disable: Wait for the state to change from : Search ---> FMRxOn");
          try {
@@ -624,6 +623,7 @@ public class FmReceiver extends FmTransceiver
    static void setSearchState(int state)
    {
       mSearchState = state;
+      Log.v(TAG, "setSearchState: Setting search state to: " +mSearchState);
       switch(mSearchState) {
          case subSrchLevel_SeekInPrg:
          case subSrchLevel_ScanInProg:
@@ -1160,12 +1160,20 @@ public class FmReceiver extends FmTransceiver
       int state = getFMState();
       /* Check current state of FM device */
       if (state == FMState_Srch_InProg) {
-         Log.v(TAG, "cancelSearch: Cancelling the on going search operation");
-         setSearchState(subSrchLevel_SrchAbort);
-         mControl.cancelSearch(sFd);
-         return true;
-      } else
+          int searchState = getSearchState();
+          if ((searchState == subSrchLevel_SeekInPrg) ||
+             (searchState == subSrchLevel_ScanInProg) ||
+             (searchState == subSrchLevel_SrchListInProg)) {
+              Log.v(TAG, "cancelSearch: Cancelling the on going search operation");
+              setSearchState(subSrchLevel_SrchAbort);
+              mControl.cancelSearch(sFd);
+              return true;
+          } else {
+              Log.d(TAG, "cancelSearch: No active search to cancel:" +searchState);
+          }
+      } else {
          Log.d(TAG, "cancelSearch: No on going search operation to cancel");
+      }
       return status;
    }
 
