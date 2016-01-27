@@ -57,4 +57,5 @@ interface IFMRadioServiceCallbacks
   void setBlendCb(int status);
   void getStationParamCb(int val, int status);
   void getStationDbgParamCb(int val, int status);
+  void onExtenCountryCodeChanged();
 }
