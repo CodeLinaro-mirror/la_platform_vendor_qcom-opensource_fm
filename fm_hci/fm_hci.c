@@ -540,16 +540,17 @@ void fm_userial_close(void) {
     pthread_cond_signal(&fmHCIControlBlock.cmd_credits_cond);
     pthread_cond_destroy(&fmHCIControlBlock.cmd_credits_cond);
 
+    ALOGE("%s  close fm userial ", __func__);
+    fm_vnd_if->op(BT_VND_OP_FM_USERIAL_CLOSE, NULL);
+
     // Join the reader thread if it's still running.
     if (lib_running) {
+        lib_running = 0;
         fm_send_event(USERIAL_RX_EXIT);
         int result = pthread_join(fmHCIControlBlock.fmRxTaskThreadId, NULL);
         if (result)
             ALOGE("%s failed to join reader thread: %d", __func__, result);
     }
-    lib_running =0;
-    ALOGE("%s  close fm userial ", __func__);
-    fm_vnd_if->op(BT_VND_OP_FM_USERIAL_CLOSE, NULL);
     // Free all buffers still waiting in the RX queue.
     //  TODO: use list data structure and clean this up.
     fm_fd = -1;
