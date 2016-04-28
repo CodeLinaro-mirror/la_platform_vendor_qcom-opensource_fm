@@ -75,5 +75,6 @@ interface IFMRadioService
     boolean isSSRInProgress();
     boolean isRtPlusSupported();
     boolean isA2DPConnected();
+    void restoreDefaults();
 }
 
