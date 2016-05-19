@@ -502,7 +502,6 @@ typedef struct {
 
 typedef struct {
     int (*hal_init)(fm_vendor_callbacks_t *p_cb);
-
     int (*set_fm_ctrl)(int ioctl, int val);
     int (*get_fm_ctrl) (int ioctl, int val);
 } fm_interface_t;
