@@ -277,11 +277,11 @@ static void *hci_read_thread(void *arg)
 
     struct fm_event_header_t *evt_buf = (struct fm_event_header_t *) malloc(sizeof(struct fm_event_header_t) + MAX_FM_EVT_PARAMS);
 
-	if (!evt_buf) {
-		ALOGE("Memory allocation failed");
-		event_notification(hci, HC_EVENT_EXIT);
-		return NULL;
-	}
+    if (!evt_buf) {
+        ALOGE("Memory allocation failed");
+        event_notification(hci, HC_EVENT_EXIT);
+        return NULL;
+    }
     length = read_fm_event(hci, evt_buf, sizeof(struct fm_event_header_t) + MAX_FM_EVT_PARAMS);
     ALOGD("length=%d\n",length);
     if(length <=0) {
@@ -530,16 +530,50 @@ static void stop_rx_thread(struct fm_hci_t *hci)
 
 static int power(struct fm_hci_t *hci, fm_power_state_t state)
 {
-    int val, ret = FM_HC_STATUS_FAIL;
-
-    if (state) {
-        ALOGI("FM-HCI: %s: Turning FM ON", __func__);
-        val = state;
-        ret = hci->vendor->op(FM_VND_OP_POWER_CTRL, &val);
+    int i,opcode,ret;
+    int init_success = 0;
+    char value[PROPERTY_VALUE_MAX] = {'\0'};
+    if (fm_hal_fd) {
+        if (state)
+            opcode = 2;
+        else {
+            opcode = 1;
+        }
+        ALOGI("%s:opcode: %x", LOG_TAG, opcode);
+        ret = write(fm_hal_fd,&opcode, 1);
+        if (ret < 0) {
+            ALOGE("failed to write fm hal socket");
+        } else {
+            ret = FM_HC_STATUS_SUCCESS;
+        }
     } else {
-        ALOGI("FM-HCI: %s: Turning FM OFF", __func__);
-        val = state;
-        ret = hci->vendor->op(FM_VND_OP_POWER_CTRL, &val);
+        ALOGE("Connect to socket failed ..");
+        ret = -1;
+    }
+    if (state == FM_RADIO_DISABLE) {
+        for (i=0; i<10; i++) {
+            property_get("wc_transport.fm_power_status", value, "0");
+            if (strcmp(value, "0") == 0) {
+                init_success = 1;
+                break;
+            } else {
+                usleep(WAIT_TIMEOUT);
+            }
+        }
+        ALOGI("fm power OFF status:%d after %f seconds \n", init_success, 0.2*i);
+        stop_fmhal_service();
+    }
+    if (state == FM_RADIO_ENABLE) {
+        for (i=0; i<10; i++) {
+            property_get("wc_transport.fm_power_status", value, "0");
+            if (strcmp(value, "1") == 0) {
+                init_success = 1;
+                break;
+            } else {
+                usleep(WAIT_TIMEOUT);
+            }
+        }
+        ALOGI("fm power ON status:%d after %f seconds \n", init_success, 0.2*i);
     }
     return ret;
 }
@@ -662,6 +696,14 @@ int fm_hci_init(fm_hci_hal_t *hci_hal)
     pthread_cond_init(&hci->event_cond, NULL);
     pthread_cond_init(&hci->cmd_credits_cond, NULL);
 
+    start_fmhal_service();
+
+    fm_hal_fd = connect_to_local_fmsocket("fmhal_sock");
+    if (fm_hal_fd == -1) {
+        ALOGI("FM hal service socket connect failed");
+        goto err_socket;
+    }
+    ALOGI("fm_hal_fd = %d", fm_hal_fd);
     ret = vendor_init(hci);
     if (ret)
         goto err_vendor;
@@ -692,13 +734,15 @@ err_thread_rx:
 err_thread_tx:
     stop_tx_thread(hci);
 err_thread_mon:
-	stop_mon_thread(hci);
+    stop_mon_thread(hci);
 err_serial:
     serial_port_close(hci);
 err_power:
     power(hci, FM_RADIO_DISABLE);
 err_vendor:
     vendor_close(hci);
+err_socket:
+    stop_fmhal_service();
 
     pthread_mutex_destroy(&hci->tx_q_lock);
     pthread_mutex_destroy(&hci->credit_lock);
@@ -709,6 +753,7 @@ err_vendor:
     lib_running = 0;
     ready_events = 0;
     hci->command_credits = 0;
+    free(hci);
 
     ALOGE("--%s fail", __func__);
     return ret;
