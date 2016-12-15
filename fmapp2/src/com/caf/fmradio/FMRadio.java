@@ -3213,6 +3213,13 @@ public class FMRadio extends Activity
           mSpeakerButton.setClickable(false);
           mMuteButton.setClickable(false);
       }
+
+      public void onExit() {
+          Log.d(LOGTAG, "mServiceCallbacks.onFmExit:");
+          if (isFmOn())
+              disableRadio();
+          finish();
+      }
    };
 
     private void registerFMSettingListner() {

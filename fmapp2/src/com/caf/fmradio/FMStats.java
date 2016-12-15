@@ -2725,6 +2725,9 @@ public class FMStats extends Activity  {
           public void onFmAudioPathStopped() {
              Log.d(LOGTAG, "mServiceCallbacks.onFmAudioPathStopped:");
           }
+          public void onExit() {
+             Log.d(LOGTAG, "mServiceCallbacks.onExit:");
+          }
       };
       /* Radio Vars */
      private Handler mHandler = new Handler();
