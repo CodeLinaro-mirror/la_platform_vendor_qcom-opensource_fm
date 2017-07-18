@@ -1,4 +1,3 @@
-ifeq (0,1)
 LOCAL_PATH:= $(call my-dir)
 LOCAL_DIR_PATH:= $(call my-dir)
 include $(CLEAR_VARS)
@@ -43,4 +42,3 @@ LOCAL_PATH := $(LOCAL_DIR_PATH)
 
 LOCAL_PATH := $(LOCAL_DIR_PATH)
 include $(LOCAL_PATH)/libfm_jni/Android.mk
-endif
