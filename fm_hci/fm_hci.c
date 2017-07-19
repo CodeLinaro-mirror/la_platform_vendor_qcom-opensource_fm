@@ -261,13 +261,17 @@ static int read_fm_event(struct fm_hci_t *hci, struct fm_event_header_t *pbuf, i
 
             } else
                 ALOGV("%s: No data available, though select returned!!!\n", __func__);
-        }
-        else if (n < 0) {
-           ALOGE("%s: select() failed with return value: %d", __func__, ret);
-           lib_running =0;
-        }
-        else if (n == 0)
+        } else if (n < 0){
+            if (errno == EINTR) {
+                 usleep(100000);
+                 continue;
+            } else {
+                ALOGE("%s: select() failed with return value: %d & err: %d", __func__, n, errno);
+                lib_running =0;
+            }
+        } else {
             ALOGE("%s: select() timeout!!!", __func__);
+        }
     }
 
     return ret;
