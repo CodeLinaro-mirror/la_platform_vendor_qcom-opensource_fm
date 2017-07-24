@@ -52,6 +52,9 @@
 #include <signal.h>
 
 static int fm_hal_fd =0;
+static const uint32_t COMMAND_PENDING_TIMEOUT_S = 8;
+struct fm_hci_t *hci_temp = NULL;
+static int is_ssr_triggered = 0;
 
 #define FM_VND_SERVICE_START "wc_transport.start_fmhci"
 #define WAIT_TIMEOUT 200000 /* 200*1000us */
@@ -121,6 +124,40 @@ static void vendor_close(struct fm_hci_t *hci)
     hci->vendor = NULL;
 }
 
+void command_timed_out(int sig) {
+
+    int ret;
+    unsigned char trig_ssr = 0xEE;     //SSR reasno 0x22 = CMD TO
+
+    ALOGI(" * Command Timed out for FM Command *signal: %d", sig);
+    if (sig == SIGALRM) {
+        if ((hci_temp != NULL) &&(!(hci_temp->command_credits))){
+            lib_running = 0;
+
+            ret = write (hci_temp->fd, &trig_ssr, 1);
+            ALOGI("Trig_ssr is being sent to BT socket, ret %d err %s",
+                            ret, strerror(errno));
+            is_ssr_triggered = 1;
+        }
+    }
+}
+
+void update_cmnd_response_timer(struct fm_hci_t *hci)
+{
+  ALOGI("update_cmnd_response_timer :current credits %d", hci->command_credits);
+
+  if (hci->command_credits) {
+    alarm(0);
+  } else {
+        hci_temp = hci;
+        if(signal(SIGALRM, command_timed_out) != SIG_ERR) {
+            alarm(COMMAND_PENDING_TIMEOUT_S);
+        } else {
+            ALOGE("Alarm not re-registered for signal");
+        }
+  }
+}
+
 /* De-queues the FM CMD from the struct transmit_queue_t */
 static void dequeue_fm_tx_cmd(struct fm_hci_t *hci)
 {
@@ -142,13 +179,12 @@ static void dequeue_fm_tx_cmd(struct fm_hci_t *hci)
 
         pthread_mutex_lock(&hci->credit_lock);
 wait_for_cmd_credits:
-        while (hci->command_credits == 0) {
+        while ((hci->command_credits == 0) && (lib_running != 0)) {
               pthread_cond_wait(&hci->cmd_credits_cond, &hci->credit_lock);
         }
 
         /* Check if we really got the command credits */
         if (hci->command_credits) {
-
             len = sizeof(struct fm_command_header_t) + temp->hdr->len;
 again:
             /* Use socket 'fd' to send the command down to WCNSS Filter */
@@ -162,6 +198,9 @@ again:
 
             /* Decrement cmd credits by '1' after sending the cmd*/
             hci->command_credits--;
+            update_cmnd_response_timer(hci);
+            ALOGI("Waiting for credits, opcode of last command sent: %02x", temp->hdr->opcode);
+
             if (temp->hdr)
                 free(temp->hdr);
             free(temp);
@@ -858,6 +897,7 @@ static void fm_hci_exit(void *arg)
     struct fm_hci_t *hci = (struct fm_hci_t *)arg;
     ALOGE("%s", __func__);
 
+    alarm(0);
     lib_running = 0;
     ready_events = HC_EVENT_EXIT;
     hci->command_credits = 0;
