@@ -57,6 +57,9 @@
 #define FM_CMD_STATUS   0x10
 #define FM_HW_ERR_EVENT 0x1A
 
+#define CHECK_PI(x) (x == FM_EVT)
+#define CHECK_LEN(x) (x <= MAX_FM_EVT_PARAMS)
+
 /* TODO: move inside context */
 static volatile uint8_t lib_running = 0;
 static volatile uint16_t ready_events = 0;
@@ -67,6 +70,20 @@ static volatile uint16_t ready_events = 0;
 enum {
     USERIAL_RX_EXIT     = 0x8000000000000000ULL
 };
+
+enum {
+    NEW_PACKET,
+    PREAMBLE,
+    PAYLOAD
+};
+
+
+enum {
+    PI_OFFSET,
+    PREAMBLE_OFFSET,
+    HEADER_LEN_OFFSET
+};
+
 
 struct transmit_queue_t {
     struct fm_command_header_t *hdr;
