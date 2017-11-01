@@ -594,6 +594,7 @@ public class FMRadio extends Activity
    public void onDestroy() {
       super.onDestroy();
       Log.d(LOGTAG, "FMRadio: onDestroy");
+      cancelSearch();
       mHandler.removeCallbacksAndMessages(null);
       cleanupTimeoutHandler();
       if(mProgressDialog != null) {
