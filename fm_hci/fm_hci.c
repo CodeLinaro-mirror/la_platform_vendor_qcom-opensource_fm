@@ -52,9 +52,13 @@
 #include <signal.h>
 
 static int fm_hal_fd =0;
+static const uint32_t COMMAND_PENDING_TIMEOUT_S = 8;
+struct fm_hci_t *hci_temp = NULL;
+static int is_ssr_triggered = 0;
 
 #define FM_VND_SERVICE_START "wc_transport.start_fmhci"
 #define WAIT_TIMEOUT 200000 /* 200*1000us */
+#define MAX_RETRY_CNT 5
 
 static void fm_hci_exit(void *arg);
 static int power(struct fm_hci_t *hci, fm_power_state_t state);
@@ -120,6 +124,40 @@ static void vendor_close(struct fm_hci_t *hci)
     hci->vendor = NULL;
 }
 
+void command_timed_out(int sig) {
+
+    int ret;
+    unsigned char trig_ssr = 0xEE;     //SSR reasno 0x22 = CMD TO
+
+    ALOGI(" * Command Timed out for FM Command *signal: %d", sig);
+    if (sig == SIGALRM) {
+        if ((hci_temp != NULL) &&(!(hci_temp->command_credits))){
+            lib_running = 0;
+
+            ret = write (hci_temp->fd, &trig_ssr, 1);
+            ALOGI("Trig_ssr is being sent to BT socket, ret %d err %s",
+                            ret, strerror(errno));
+            is_ssr_triggered = 1;
+        }
+    }
+}
+
+void update_cmnd_response_timer(struct fm_hci_t *hci)
+{
+  ALOGI("update_cmnd_response_timer :current credits %d", hci->command_credits);
+
+  if (hci->command_credits) {
+    alarm(0);
+  } else {
+        hci_temp = hci;
+        if(signal(SIGALRM, command_timed_out) != SIG_ERR) {
+            alarm(COMMAND_PENDING_TIMEOUT_S);
+        } else {
+            ALOGE("Alarm not re-registered for signal");
+        }
+  }
+}
+
 /* De-queues the FM CMD from the struct transmit_queue_t */
 static void dequeue_fm_tx_cmd(struct fm_hci_t *hci)
 {
@@ -141,13 +179,12 @@ static void dequeue_fm_tx_cmd(struct fm_hci_t *hci)
 
         pthread_mutex_lock(&hci->credit_lock);
 wait_for_cmd_credits:
-        while (hci->command_credits == 0) {
+        while ((hci->command_credits == 0) && (lib_running != 0)) {
               pthread_cond_wait(&hci->cmd_credits_cond, &hci->credit_lock);
         }
 
         /* Check if we really got the command credits */
         if (hci->command_credits) {
-
             len = sizeof(struct fm_command_header_t) + temp->hdr->len;
 again:
             /* Use socket 'fd' to send the command down to WCNSS Filter */
@@ -161,6 +198,9 @@ again:
 
             /* Decrement cmd credits by '1' after sending the cmd*/
             hci->command_credits--;
+            update_cmnd_response_timer(hci);
+            ALOGI("Waiting for credits, opcode of last command sent: %02x", temp->hdr->opcode);
+
             if (temp->hdr)
                 free(temp->hdr);
             free(temp);
@@ -175,18 +215,54 @@ again:
     }
 }
 
+static void process_fm_event(struct fm_hci_t *hci, struct fm_event_header_t *pbuf)
+{
+    int status = 0;
+    pthread_mutex_lock(&hci->credit_lock);
+    if (pbuf->evt_code == FM_CMD_COMPLETE) {
+        hci->command_credits = pbuf->params[0];
+        pthread_cond_signal(&hci->cmd_credits_cond);
+    } else if (pbuf->evt_code == FM_CMD_STATUS) {
+        hci->command_credits = pbuf->params[1];
+        pthread_cond_signal(&hci->cmd_credits_cond);
+    } else if (pbuf->evt_code == FM_HW_ERR_EVENT) {
+        ALOGI("%s: FM H/w Err Event Recvd. Event Code: 0x%2x", __func__, pbuf->evt_code);
+        hci->vendor->ssr_cleanup(0x22);
+        status  = power(hci, FM_RADIO_DISABLE);
+        if (status < 0) {
+            ALOGE("power off fm radio failed during SSR ");
+        }
+    } else {
+        ALOGE("%s: Not CS/CC Event: Recvd. Event Code: 0x%2x", __func__, pbuf->evt_code);
+    }
+    pthread_mutex_unlock(&hci->credit_lock);
+
+    ALOGI("%s: Notifying 'hci_tx_thread' availability of FM event or data...", __func__);
+    event_notification(hci, HC_EVENT_RX);
+
+    if (hci->cb && hci->cb->process_event)
+        hci->cb->process_event(hci->private_data, (uint8_t *)pbuf);
+    else
+        ALOGE("%s: ASSERT $$$$$$ Callback function NULL $$$$$", __func__);
+}
+
 static int read_fm_event(struct fm_hci_t *hci, struct fm_event_header_t *pbuf, int len)
 {
     fd_set readFds;
     sigset_t sigmask, emptymask;
-    int n = 0, ret = -1, evt_len = -1,status=0;
+    int n = 0, ret = -1, evt_len = -1, counter = 0;
+    bool partial_read = false;
     volatile int fd = hci->fd;
     struct sigaction action;
+
+    int bytes_to_read = 1;
+    int offset = 0, err = 0, remaining_bytes =0;
+    int state = NEW_PACKET;
 
     sigemptyset(&sigmask);
     sigaddset(&sigmask, SIGUSR1);
     if (sigprocmask(SIG_BLOCK, &sigmask, NULL) == -1) {
-    ALOGE("failed to sigprocmask");
+        ALOGE("failed to sigprocmask");
     }
     memset(&action, 0, sizeof(struct sigaction));
     sigemptyset(&action.sa_mask);
@@ -196,7 +272,7 @@ static int read_fm_event(struct fm_hci_t *hci, struct fm_event_header_t *pbuf, i
     sigemptyset(&emptymask);
 
     if (sigaction(SIGUSR1, &action, NULL) < 0) {
-    ALOGE("%s:sigaction failed", __func__);
+        ALOGE("%s:sigaction failed", __func__);
     }
 
     while (lib_running)
@@ -204,72 +280,111 @@ static int read_fm_event(struct fm_hci_t *hci, struct fm_event_header_t *pbuf, i
         FD_ZERO(&readFds);
         FD_SET(fd, &readFds);
 
-        ALOGV("%s: Waiting for events from WCNSS FILTER...\n", __func__);
+        ALOGV("%s: Waiting for events from WCNSS FILTER...", __func__);
 
         /* Wait for event/data from WCNSS Filter */
         n = pselect(fd+1, &readFds, NULL, NULL, NULL, &emptymask);
         if (n > 0)
         {
             /* Check if event is available or not */
-            if (FD_ISSET(fd, &readFds)) {
-                ret = read(fd, (uint8_t *)pbuf, (size_t)(sizeof(struct fm_event_header_t) + MAX_FM_EVT_PARAMS));
-                if (0 == ret) {
-                    ALOGV("%s: read() returned '0' bytes\n", __func__);
-                    break;
-                }
-                else {
-                    ALOGV("%s: read() returned %d bytes of FM event/data\n", __func__, ret);
-                    while (ret > 0) {
-                        pthread_mutex_lock(&hci->credit_lock);
-                        if (pbuf->evt_code == FM_CMD_COMPLETE) {
-                            hci->command_credits = pbuf->params[0];
-                            pthread_cond_signal(&hci->cmd_credits_cond);
-                        } else if (pbuf->evt_code == FM_CMD_STATUS) {
-                            hci->command_credits = pbuf->params[1];
-                            pthread_cond_signal(&hci->cmd_credits_cond);
-                        } else if (pbuf->evt_code == FM_HW_ERR_EVENT) {
-                              ALOGI("%s: FM H/w Err Event Recvd. Event Code: 0x%2x", __func__, pbuf->evt_code);
-                              hci->vendor->ssr_cleanup(0x22);
-                              status  = power(hci, FM_RADIO_DISABLE);
-                              if (status < 0) {
-                                 ALOGE("power off fm radio failed during SSR ");
-                              }
-                        } else {
-                            ALOGE("%s: Not CS/CC Event: Recvd. Event Code: 0x%2x", __func__, pbuf->evt_code);
-                        }
-                        pthread_mutex_unlock(&hci->credit_lock);
+            if (FD_ISSET(fd, &readFds)){
+                // 1 byte to be read here.
+                do {
+                    ALOGV("%s: bytes_to_read (%d) read_already (%d) offset (%d)", __func__,
+                             bytes_to_read, ret, offset);
+                    ret = read(fd, (uint8_t *)pbuf + offset, (size_t)(bytes_to_read));
+                    if(ret == 0){
+                        //EOF , continue reading
+                        ALOGD("%s: got EOF , continue next packet", __func__);
+                        counter++;
+                        usleep(WAIT_TIMEOUT);
 
-                        evt_len = pbuf->evt_len;
-
-                        /* Notify 'hci_tx_thread' about availability of event or data */
-                        ALOGI("%s: \nNotifying 'hci_tx_thread' availability of FM event or data...\n", __func__);
-                        event_notification(hci, HC_EVENT_RX);
-
-                        if (hci->cb && hci->cb->process_event)
-                            hci->cb->process_event(hci->private_data, (uint8_t *)pbuf);
-                        else
-                            ALOGE("%s: ASSERT $$$$$$ Callback function NULL $$$$$", __func__);
-
-                        ret = ret - (evt_len + 3);
-                        ALOGD("%s: Length of available bytes @ HCI Layer: %d", __func__, ret);
-                        if (ret > 0) {
-                            ALOGE("%s: Remaining bytes of event/data: %d", __func__, ret);
-                            pbuf = (struct fm_event_header_t *)&pbuf->params[evt_len];
+                        if (counter == MAX_RETRY_CNT)
+                            err = -1;
+                        break;
+                    } else if (ret < bytes_to_read) {
+                        //short read , we need to hold the full packet here.
+                        ALOGV("%s:Partial read ret (%d) bytes_to_read(%d)", __func__, ret,
+                                bytes_to_read);
+                        counter = 0;
+                        remaining_bytes = bytes_to_read-ret;
+                        bytes_to_read = remaining_bytes;
+                        partial_read = true;
+                        offset += ret;
+                        continue;
+                    }
+                    if (ret == bytes_to_read)
+                    { // we received full request
+                        counter = 0;
+                        switch (state)
+                        {
+                            case NEW_PACKET:
+                                ALOGV("%s: New packet [%02x]", __func__, ((uint8_t *)pbuf)[PI_OFFSET]);
+                                if(CHECK_PI(((uint8_t *)pbuf)[PI_OFFSET]))
+                                {
+                                    //valid packet for FM received
+                                    bytes_to_read = HEADER_LEN_OFFSET;
+                                    offset += PREAMBLE_OFFSET;
+                                    state = PREAMBLE;
+                                    ALOGV("%s:Header read", __func__);
+                                } else {
+                                    ALOGE("%s: Wrong header PI (%02x)", __func__, ((uint8_t *)pbuf)[PI_OFFSET]);
+                                    err = -1;
+                                }
+                                break;
+                            case PREAMBLE :
+                                ALOGV("%s: PREAMBLE recvd [%02x][%02x][%02x]", __func__,((uint8_t *)(pbuf))[0], ((uint8_t *)(pbuf))[1], ((uint8_t *)(pbuf))[2]);
+                                if (CHECK_LEN(((uint8_t *)pbuf)[HEADER_LEN_OFFSET]))
+                                {
+                                    //valid len of FM packet
+                                    bytes_to_read = ((uint8_t *)pbuf)[HEADER_LEN_OFFSET];
+                                    if (partial_read) {
+                                        offset = offset + 1;
+                                        partial_read = false;
+                                    } else {
+                                        offset += HEADER_LEN_OFFSET;
+                                    }
+                                    state = PAYLOAD;
+                                    ALOGV("%s:Preamble read", __func__);
+                                } else {
+                                    ALOGE("%s: Wrong header LEN(%02x)", __func__, ((uint8_t *)pbuf)[HEADER_LEN_OFFSET]);
+                                    err = -1;
+                                }
+                                break;
+                            case PAYLOAD:
+                                // read the full 1 FM Packet now.
+                                //do processing here
+                                ALOGV("%s: Full Packet Received", __func__);
+                                process_fm_event(hci, pbuf);
+                                bytes_to_read = 1;
+                                offset = 0;
+                                remaining_bytes = 0;
+                                state = NEW_PACKET;
+                                break;
                         }
                     }
-                } //end of processing the event
-
-            } else
-                ALOGV("%s: No data available, though select returned!!!\n", __func__);
-        }
-        else if (n < 0) {
-           ALOGE("%s: select() failed with return value: %d", __func__, ret);
-           lib_running =0;
-        }
-        else if (n == 0)
+                } while ((ret > 0) && (!err));
+            } else {
+                ALOGE("%s: FDSet Wrongly Signalled continue", __func__ );
+                break;
+            }
+            if (err != 0 )
+            {
+                ALOGE("%s: Error in packet or packet not available from filter: %d", __func__, err);
+                lib_running = 0;
+            }
+        } else if (n < 0) { // Pselect retuned with error.
+            if (errno == EINTR) {
+                 usleep(100000);
+                 continue;
+            } else {
+                ALOGE("%s: select() failed with return value: %d & err: %d", __func__, n, errno);
+                lib_running =0;
+            }
+        } else {
             ALOGE("%s: select() timeout!!!", __func__);
-    }
-
+        }
+    } //librunning
     return ret;
 }
 
@@ -782,6 +897,7 @@ static void fm_hci_exit(void *arg)
     struct fm_hci_t *hci = (struct fm_hci_t *)arg;
     ALOGE("%s", __func__);
 
+    alarm(0);
     lib_running = 0;
     ready_events = HC_EVENT_EXIT;
     hci->command_credits = 0;
