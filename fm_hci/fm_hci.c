@@ -55,6 +55,7 @@ static int fm_hal_fd =0;
 static const uint32_t COMMAND_PENDING_TIMEOUT_S = 8;
 struct fm_hci_t *hci_temp = NULL;
 static int is_ssr_triggered = 0;
+static int is_end_of_file = 0;
 
 #define FM_VND_SERVICE_START "wc_transport.start_fmhci"
 #define WAIT_TIMEOUT 200000 /* 200*1000us */
@@ -227,10 +228,16 @@ static void process_fm_event(struct fm_hci_t *hci, struct fm_event_header_t *pbu
         pthread_cond_signal(&hci->cmd_credits_cond);
     } else if (pbuf->evt_code == FM_HW_ERR_EVENT) {
         ALOGI("%s: FM H/w Err Event Recvd. Event Code: 0x%2x", __func__, pbuf->evt_code);
-        hci->vendor->ssr_cleanup(0x22);
-        status  = power(hci, FM_RADIO_DISABLE);
+        if (is_ssr_triggered)         //If ssr was triggered during command timeout.
+            pthread_cond_signal(&hci->cmd_credits_cond);
+        if (!is_ssr_triggered && !is_end_of_file)   //if it ia a normal HW error event received from SOC.
+            hci->vendor->ssr_cleanup(0x22);
+
+        status  = power(hci, FM_RADIO_DISABLE);    //Should be done while EOF and other cases too.
         if (status < 0) {
-            ALOGE("power off fm radio failed during SSR ");
+            ALOGE("power off fm radio failed");
+            ALOGD("%s:calling fm close\n", LOG_TAG );
+            fm_hci_close(hci);
         }
     } else {
         ALOGE("%s: Not CS/CC Event: Recvd. Event Code: 0x%2x", __func__, pbuf->evt_code);
@@ -299,8 +306,13 @@ static int read_fm_event(struct fm_hci_t *hci, struct fm_event_header_t *pbuf, i
                         counter++;
                         usleep(WAIT_TIMEOUT);
 
-                        if (counter == MAX_RETRY_CNT)
+                        if (counter == MAX_RETRY_CNT) {
+                            ALOGV("%s: Not getting packets from filter", __func__);
+                            pbuf->evt_code = FM_HW_ERR_EVENT;
+                            is_end_of_file = 1;
                             err = -1;
+                            process_fm_event(hci, pbuf);
+                        }
                         break;
                     } else if (ret < bytes_to_read) {
                         //short read , we need to hold the full packet here.
@@ -363,7 +375,7 @@ static int read_fm_event(struct fm_hci_t *hci, struct fm_event_header_t *pbuf, i
                                 break;
                         }
                     }
-                } while ((ret > 0) && (!err));
+                } while ((ret > 0) && (err == 0));
             } else {
                 ALOGE("%s: FDSet Wrongly Signalled continue", __func__ );
                 break;
@@ -658,7 +670,7 @@ static void stop_rx_thread(struct fm_hci_t *hci)
 
 static int power(struct fm_hci_t *hci, fm_power_state_t state)
 {
-        int i,opcode,ret;
+        int i,opcode,ret = -1;
         int init_success = 0;
         char value[PROPERTY_VALUE_MAX] = {'\0'};
         if (fm_hal_fd)
